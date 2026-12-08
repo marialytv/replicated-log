@@ -2,23 +2,24 @@ using MasterService.Managers;
 using MasterService.Settings;
 using Serilog;
 
-var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddGrpc();
-var url = builder.Configuration["ServiceConfig:SelfUrl"];
+var app = Program.BuildApplication(WebApplication.CreateBuilder(args));
+app.Run(app.Configuration["ServiceConfig:SelfUrl"]);
 
-builder.Services.Configure<ServiceSetting>(
-    builder.Configuration.GetSection("ServiceConfig"));
-builder.Services.AddSingleton<ClusterManager>();
+public partial class Program
+{
+    public static WebApplication BuildApplication(WebApplicationBuilder builder)
+    {
+        builder.Services.AddGrpc();
+        builder.Services.Configure<ServiceSetting>(builder.Configuration.GetSection("ServiceConfig"));
+        builder.Services.AddHttpClient();
+        builder.Services.AddSingleton<ClusterManager>();
+        builder.Services.AddSingleton<MessageLog>();
+        builder.Services.AddSerilog((services, loggerConfiguration) => loggerConfiguration
+            .ReadFrom.Configuration(builder.Configuration)
+            .ReadFrom.Services(services));
 
-//setup logging
-
-builder.Services.AddSerilog((services, loggerConfiguration) => loggerConfiguration
-    .ReadFrom.Configuration(builder.Configuration)
-    .ReadFrom.Services(services));
-
-var app = builder.Build();
-
-app.MapGrpcService<MessageServiceImpl>();
-app.Run(url);
-
-public partial class Program { }
+        var application = builder.Build();
+        application.MapGrpcService<MessageServiceImpl>();
+        return application;
+    }
+}

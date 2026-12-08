@@ -6,6 +6,7 @@ service MessageService {
   rpc GetMessages (Empty) returns (MessageList);
   
   rpc AddMessage (MessageRequest) returns (MessageResponse);
+  rpc ReplicateMessage (MessageRequest) returns (Empty);
 }
 
 message Empty {}

@@ -1,85 +1,114 @@
-﻿namespace MessageServiceTests;
 using System.Diagnostics;
-using Grpc.Net.Client;
 using GrpcServices;
-using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Extensions.Configuration;
-using NUnit.Framework;
+
+namespace MessageServiceTests;
 
 [TestFixture]
-[NonParallelizable]
 public class MessageServiceTest
 {
-    private KestrelWebApplicationFactory<Program>? _secondary1Factory;
-    private KestrelWebApplicationFactory<Program>? _secondary2Factory;
-    private WebApplicationFactory<Program>? _masterFactory;
-    
-    public void Setup(int secondary1Delay, int secondary2Delay)
+    [Test]
+    public async Task ChangesAndRemovesDelaysOnTheSameCluster()
     {
-        _secondary1Factory = new KestrelWebApplicationFactory<Program>(5001, new Dictionary<string, string>
-        {
-            { "ServiceConfig:DelayInSec", secondary1Delay.ToString() },
-            { "ServiceConfig:IsMaster", "false" },
-            { "ServiceConfig:SelfUrl", "http://localhost:5001"}
-        });
-        _secondary2Factory = new KestrelWebApplicationFactory<Program>(5002, new Dictionary<string, string>
-        {
-            { "ServiceConfig:DelayInSec", secondary2Delay.ToString() },
-            { "ServiceConfig:IsMaster", "false" },
-            { "ServiceConfig:SelfUrl", "http://localhost:5002"}
-        });
-        _secondary1Factory.Boot();
-        _secondary2Factory.Boot();
-        
-        _masterFactory = new WebApplicationFactory<Program>()
-            .WithWebHostBuilder(builder =>
-            {
-                builder.ConfigureAppConfiguration((context, config) =>
-                {
-                    var configs = new Dictionary<string, string>
-                    {
-                        { "ServiceConfig:DelayInSec", "0" },
-                        { "ServiceConfig:IsMaster", "true" },
-                        { "ServiceConfig:SelfUrl", "http://localhost:5003" },
-                        { "ServiceConfig:SecondariesEndpoints:0", "http://localhost:5001" },
-                        { "ServiceConfig:SecondariesEndpoints:1", "http://localhost:5002" }
-                    };
-                    config.AddInMemoryCollection(configs!);
-                });
-            });
+        await using var cluster = await ClusterHarness.StartAsync();
+        var master = cluster.ConnectToMaster();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        cluster.SetSecondary1Delay(5);
+        var started = Stopwatch.GetTimestamp();
+        await WriteMessage(master, "m1", TimeSpan.FromSeconds(10), timeout.Token);
+        Assert.That(Stopwatch.GetElapsedTime(started), Is.GreaterThanOrEqualTo(TimeSpan.FromSeconds(4.9)), "m1 waits for S1");
+        Assert.That(await ReadMessages(master, timeout.Token), Is.EqualTo(new[] { "m1" }));
+
+        cluster.SetSecondary2Delay(6);
+        started = Stopwatch.GetTimestamp();
+        await WriteMessage(master, "m2", TimeSpan.FromSeconds(10), timeout.Token);
+        Assert.That(Stopwatch.GetElapsedTime(started), Is.GreaterThanOrEqualTo(TimeSpan.FromSeconds(5.9)), "m2 waits for S2");
+        Assert.That(await ReadMessages(master, timeout.Token), Is.EqualTo(new[] { "m1", "m2" }));
+
+        cluster.SetSecondary1Delay(0);
+        cluster.SetSecondary2Delay(0);
+        await WriteMessage(master, "m3", TimeSpan.FromSeconds(4), timeout.Token);
+
+        string[] expected = ["m1", "m2", "m3"];
+        Assert.That(await ReadMessages(master, timeout.Token), Is.EqualTo(expected), "Master");
+        Assert.That(await ReadMessages(cluster.Secondary1, timeout.Token), Is.EqualTo(expected), "Secondary1");
+        Assert.That(await ReadMessages(cluster.Secondary2, timeout.Token), Is.EqualTo(expected), "Secondary2");
     }
-    
-    [TearDown]
-    public void TearDown()
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ReplicatesInParallelAndWaitsForBothAcknowledgements(bool releaseSecondary1First)
     {
-        _masterFactory?.Dispose();
-        _secondary1Factory?.RealKestrelHost?.StopAsync().Wait();
-        _secondary1Factory?.Dispose();
-        _secondary2Factory?.RealKestrelHost?.StopAsync().Wait();
-        _secondary2Factory?.Dispose();
+        var secondary1Gate = new ReplicationGate();
+        var secondary2Gate = new ReplicationGate();
+        await using var cluster = await ClusterHarness.StartAsync(secondary1Gate, secondary2Gate);
+        var master = cluster.ConnectToMaster();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var call = master.AddMessageAsync(new MessageRequest { Message = "pending" },
+            cancellationToken: timeout.Token);
+        var write = call.ResponseAsync;
+        string[] expected = ["pending"];
+
+        // A sequential sender cannot reach both links with both requests held here.
+        await Task.WhenAll(secondary1Gate.RequestSent, secondary2Gate.RequestSent).WaitAsync(timeout.Token);
+        Assert.That(await ReadMessages(master, timeout.Token), Is.EqualTo(expected), "Master appends before replication");
+        Assert.That(await ReadMessages(cluster.Secondary1, timeout.Token), Is.Empty, "S1 has not received the write");
+        Assert.That(await ReadMessages(cluster.Secondary2, timeout.Token), Is.Empty, "S2 has not received the write");
+        Assert.That(write.IsCompleted, Is.False, "The client is still waiting for both ACKs");
+
+        secondary1Gate.AllowRequest();
+        secondary2Gate.AllowRequest();
+        await Task.WhenAll(secondary1Gate.AckReceived, secondary2Gate.AckReceived).WaitAsync(timeout.Token);
+        Assert.That(await ReadMessages(cluster.Secondary1, timeout.Token), Is.EqualTo(expected), "S1 appends before ACK");
+        Assert.That(await ReadMessages(cluster.Secondary2, timeout.Token), Is.EqualTo(expected), "S2 appends before ACK");
+
+        var firstAck = releaseSecondary1First ? secondary1Gate : secondary2Gate;
+        var lastAck = releaseSecondary1First ? secondary2Gate : secondary1Gate;
+        await firstAck.AllowAcknowledgement().WaitAsync(timeout.Token);
+        var observationWindow = Task.Delay(TimeSpan.FromMilliseconds(250), timeout.Token);
+        Assert.That(await Task.WhenAny(write, observationWindow), Is.SameAs(observationWindow),
+            "One ACK must leave the client waiting");
+
+        await lastAck.AllowAcknowledgement().WaitAsync(timeout.Token);
+        Assert.That((await write.WaitAsync(timeout.Token)).Message, Is.EqualTo("pending"));
     }
 
     [Test]
-    [TestCase(2,5,5)]
-    [TestCase(0,0,0)]
-    [TestCase(7,4,7)]
-    public void Master_Should_Wait_All_Secondaries(int secondary1Delay, int secondary2Delay, int expected)
+    public async Task ConcurrentClientWritesAreAllStoredOnEveryNode()
     {
-        Setup(secondary1Delay, secondary2Delay);
-        
-        var httpClient = _masterFactory!.CreateDefaultClient();
-        var masterChannel = GrpcChannel.ForAddress("http://localhost:5003", new GrpcChannelOptions
-        {
-            HttpClient = httpClient
-        });
-        
-        var masterClient = new MessageService.MessageServiceClient(masterChannel);
-        
-        var stopwatch = new Stopwatch();
-        stopwatch.Start();
-        masterClient.AddMessage(new MessageRequest{Message = "msg1"});
-        stopwatch.Stop();
-        
-        Assert.That(stopwatch.Elapsed.Seconds, Is.EqualTo(expected));
+        await using var cluster = await ClusterHarness.StartAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        const int clientCount = 8;
+        const int writesPerClient = 32;
+        var batches = Enumerable.Range(0, clientCount)
+            .Select(client => Enumerable.Range(0, writesPerClient).Select(message => $"{client}-{message}").ToArray())
+            .ToArray();
+        var clients = batches.Select(_ => cluster.ConnectToMaster()).ToArray();
+
+        var writes = clients.Zip(batches, (client, messages) =>
+            messages.Select(message => WriteMessage(client, message, TimeSpan.FromSeconds(20), timeout.Token)));
+        var responses = await Task.WhenAll(writes.SelectMany(batch => batch));
+
+        var expected = batches.SelectMany(batch => batch).ToArray();
+        Assert.That(responses.Select(response => response.Message), Is.EqualTo(expected), "Write responses");
+        Assert.That(await ReadMessages(clients[0], timeout.Token), Is.EquivalentTo(expected), "Master");
+        Assert.That(await ReadMessages(cluster.Secondary1, timeout.Token), Is.EquivalentTo(expected), "Secondary1");
+        Assert.That(await ReadMessages(cluster.Secondary2, timeout.Token), Is.EquivalentTo(expected), "Secondary2");
+    }
+
+    private static async Task<MessageResponse> WriteMessage(MessageService.MessageServiceClient client, string message,
+        TimeSpan deadline, CancellationToken cancellationToken)
+    {
+        using var call = client.AddMessageAsync(new MessageRequest { Message = message },
+            deadline: DateTime.UtcNow + deadline, cancellationToken: cancellationToken);
+        return await call.ResponseAsync;
+    }
+
+    private static async Task<string[]> ReadMessages(MessageService.MessageServiceClient client,
+        CancellationToken cancellationToken)
+    {
+        using var call = client.GetMessagesAsync(new Empty(), cancellationToken: cancellationToken);
+        var response = await call.ResponseAsync;
+        return response.Items.Select(item => item.Message).ToArray();
     }
 }

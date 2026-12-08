@@ -1,48 +1,43 @@
 using Grpc.Core;
 using GrpcServices;
 using MasterService.Managers;
+using MasterService.Settings;
+using Microsoft.Extensions.Options;
 
-public class MessageServiceImpl : MessageService.MessageServiceBase
+public sealed class MessageServiceImpl(
+    ClusterManager cluster, MessageLog log, IOptionsMonitor<ServiceSetting> settings,
+    ILogger<MessageServiceImpl> logger) : MessageService.MessageServiceBase
 {
-    private readonly ClusterManager _clusterManager;
-    private readonly ILogger<MessageServiceImpl> _logger;
-
-    private static readonly List<MessageResponse> _items = new();
-
-    public MessageServiceImpl(ClusterManager clusterManager, ILogger<MessageServiceImpl> logger)
-    {
-        _clusterManager = clusterManager;
-        _logger = logger;
-    }
-
     public override Task<MessageList> GetMessages(Empty request, ServerCallContext context)
     {
-        _logger.LogInformation($"GetMessages called.");
-        var list = new MessageList();
-        list.Items.AddRange(_items);
-        return Task.FromResult(list);
+        logger.LogInformation("Reading local messages");
+        return Task.FromResult(log.Snapshot());
     }
 
-    public override Task<MessageResponse> AddMessage(MessageRequest request, ServerCallContext context)
+    public override async Task<MessageResponse> AddMessage(MessageRequest request, ServerCallContext context)
     {
-        _logger.LogInformation($"AddMessage called with message: {request.Message}.");
+        if (!cluster.IsMaster)
+            throw new RpcException(new Status(StatusCode.FailedPrecondition, "Send client writes to the master."));
 
-        if (_clusterManager.ServiceSetting.IsMaster)
-        {
-            var secondaryTasks = _clusterManager.Clients.Select(client =>
-                client.AddMessageAsync(request, cancellationToken: context.CancellationToken).ResponseAsync
-            ).ToList();
-            Task.WaitAll(secondaryTasks);
-        }
-        
-        var newItem = new MessageResponse
-        {
-            Message = request.Message
-        };
-        
-        Thread.Sleep(_clusterManager.ServiceSetting.Delay);
-        _items.Add(newItem);
-        _logger.LogInformation($"AddMessage finished for message: {request.Message}.");
-        return Task.FromResult(newItem);
+        log.Append(request.Message);
+        logger.LogInformation("Master appended {Message}. Waiting for {ReplicaCount} ACKs",
+            request.Message, cluster.Clients.Count);
+
+        await Task.WhenAll(cluster.Clients.Select(client =>
+            client.ReplicateMessageAsync(request, cancellationToken: context.CancellationToken).ResponseAsync));
+
+        logger.LogInformation("All replicas acknowledged {Message}", request.Message);
+        return new MessageResponse { Message = request.Message };
+    }
+
+    public override async Task<Empty> ReplicateMessage(MessageRequest request, ServerCallContext context)
+    {
+        if (cluster.IsMaster)
+            throw new RpcException(new Status(StatusCode.FailedPrecondition, "Replication targets a secondary."));
+
+        await Task.Delay(settings.CurrentValue.Delay, context.CancellationToken);
+        log.Append(request.Message);
+        logger.LogInformation("Secondary appended {Message}. Returning ACK", request.Message);
+        return new Empty();
     }
 }
