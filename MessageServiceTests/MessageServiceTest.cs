@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Grpc.Core;
 using GrpcServices;
 
 namespace MessageServiceTests;
@@ -108,6 +109,152 @@ public class MessageServiceTest
         Assert.That(await ReadMessages(cluster.Secondary1, timeout.Token), Is.EqualTo(new[] { "pending" }));
     }
 
+    [TestCase(3, 2)]
+    [TestCase(4, 3)]
+    [TestCase(0, 3)]
+    public async Task FourNodeClusterWaitsForTheRequestedNumberOfAcks(int writeConcern, int replicaAcks)
+    {
+        ReplicationGate[] links = [new(), new(), new()];
+        await using var cluster = await ClusterHarness.StartAsync(3, links);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var master = cluster.ConnectToMaster();
+        var write = WriteMessage(master, "m1", TimeSpan.FromSeconds(10), timeout.Token, writeConcern);
+
+        await Task.WhenAll(links.Select(link => link.RequestSent)).WaitAsync(timeout.Token);
+        foreach (var link in links.Take(replicaAcks - 1))
+            await ReleaseReplicaAsync(link, timeout.Token);
+
+        await AssertWriteIsPendingAsync(write, timeout.Token);
+        await ReleaseReplicaAsync(links[replicaAcks - 1], timeout.Token);
+        Assert.That((await write.WaitAsync(timeout.Token)).Message, Is.EqualTo("m1"));
+
+        foreach (var link in links.Skip(replicaAcks))
+            await ReleaseReplicaAsync(link, timeout.Token);
+
+        foreach (var replica in cluster.Secondaries)
+            Assert.That(await ReadMessages(replica, timeout.Token), Is.EqualTo(new[] { "m1" }));
+    }
+
+    [Test]
+    public async Task FailedReplicaDoesNotEndTheWaitForAHealthyReplica()
+    {
+        var failed = new ReplicationGate();
+        var healthy = new ReplicationGate();
+        await using var cluster = await ClusterHarness.StartAsync(failed, healthy);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var master = cluster.ConnectToMaster();
+        var write = WriteMessage(master, "m1", TimeSpan.FromSeconds(10), timeout.Token, writeConcern: 2);
+
+        await Task.WhenAll(failed.RequestSent, healthy.RequestSent).WaitAsync(timeout.Token);
+        failed.FailRequest();
+        await AssertWriteIsPendingAsync(write, timeout.Token);
+
+        await ReleaseReplicaAsync(healthy, timeout.Token);
+        Assert.That((await write.WaitAsync(timeout.Token)).Message, Is.EqualTo("m1"));
+        Assert.That(await ReadMessages(cluster.Secondary1, timeout.Token), Is.Empty);
+        Assert.That(await ReadMessages(cluster.Secondary2, timeout.Token), Is.EqualTo(new[] { "m1" }));
+    }
+
+    [Test]
+    public async Task ImpossibleWriteConcernReturnsUnavailableWhileTheRemainingReplicaIsPending()
+    {
+        var failed1 = new ReplicationGate();
+        var failed2 = new ReplicationGate();
+        var healthy = new ReplicationGate();
+        await using var cluster = await ClusterHarness.StartAsync(3, failed1, failed2, healthy);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var master = cluster.ConnectToMaster();
+        var write = WriteMessage(master, "m1", TimeSpan.FromSeconds(10), timeout.Token, writeConcern: 3);
+
+        await Task.WhenAll(failed1.RequestSent, failed2.RequestSent, healthy.RequestSent).WaitAsync(timeout.Token);
+        failed1.FailRequest();
+        failed2.FailRequest();
+        var error = Assert.ThrowsAsync<RpcException>(async () => await write.WaitAsync(timeout.Token));
+        Assert.That(error!.StatusCode, Is.EqualTo(StatusCode.Unavailable));
+        Assert.That(await ReadMessages(master, timeout.Token), Is.EqualTo(new[] { "m1" }));
+
+        await ReleaseReplicaAsync(healthy, timeout.Token);
+        Assert.That(await ReadMessages(cluster.Secondaries[2], timeout.Token), Is.EqualTo(new[] { "m1" }));
+    }
+
+    [TestCase(-1)]
+    [TestCase(4)]
+    public async Task OutOfRangeWriteConcernDoesNotAppendAnEntry(int writeConcern)
+    {
+        await using var cluster = await ClusterHarness.StartAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var master = cluster.ConnectToMaster();
+
+        var error = Assert.ThrowsAsync<RpcException>(async () =>
+            await WriteMessage(master, "invalid", TimeSpan.FromSeconds(10), timeout.Token, writeConcern));
+        Assert.That(error!.StatusCode, Is.EqualTo(StatusCode.InvalidArgument));
+        Assert.That(await ReadMessages(master, timeout.Token), Is.Empty);
+
+        await WriteMessage(master, "m1", TimeSpan.FromSeconds(10), timeout.Token);
+        Assert.That(await ReadMessages(cluster.Secondary1, timeout.Token), Is.EqualTo(new[] { "m1" }));
+        Assert.That(await ReadMessages(cluster.Secondary2, timeout.Token), Is.EqualTo(new[] { "m1" }));
+    }
+
+    [Test]
+    public async Task TransportDeliversABatchInReverseButSecondaryPublishesTheMasterOrder()
+    {
+        var reorder = new ReorderingLink();
+        await using var cluster = await ClusterHarness.StartAsync(secondary1Link: reorder);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var master = cluster.ConnectToMaster();
+
+        await WriteMessage(master, "m1", TimeSpan.FromSeconds(10), timeout.Token, writeConcern: 1);
+        await reorder.FirstBuffered.WaitAsync(timeout.Token);
+        Assert.That(await ReadMessages(cluster.Secondary1, timeout.Token), Is.Empty);
+
+        await WriteMessage(master, "m2", TimeSpan.FromSeconds(10), timeout.Token, writeConcern: 3);
+        Assert.That(reorder.ArrivalOrder, Is.EqualTo(new long[] { 2, 1 }));
+        Assert.That(await ReadMessages(cluster.Secondary1, timeout.Token), Is.EqualTo(new[] { "m1", "m2" }));
+        Assert.That(await ReadMessages(cluster.Secondary2, timeout.Token), Is.EqualTo(new[] { "m1", "m2" }));
+    }
+
+    [Test]
+    public async Task LaterW1CompletesWhileW3WaitsAndTheDelayedReplicaCatchesUp()
+    {
+        var slowLink = new ReplicationGate(passFirstRequest: true);
+        await using var cluster = await ClusterHarness.StartAsync(secondary2Link: slowLink);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var master = cluster.ConnectToMaster();
+        var deadline = TimeSpan.FromSeconds(10);
+
+        await WriteMessage(master, "m1", deadline, timeout.Token, writeConcern: 1);
+        await WaitForLogAsync(cluster.Secondary2, ["m1"], timeout.Token);
+        await WriteMessage(master, "m2", deadline, timeout.Token, writeConcern: 2);
+        var waiting = WriteMessage(master, "m3", deadline, timeout.Token, writeConcern: 3);
+        await WaitForLogAsync(master, ["m1", "m2", "m3"], timeout.Token);
+        await WriteMessage(master, "m4", deadline, timeout.Token, writeConcern: 1);
+
+        Assert.That(waiting.IsCompleted, Is.False);
+        string[] fullLog = ["m1", "m2", "m3", "m4"];
+        await WaitForLogAsync(cluster.Secondary1, fullLog, timeout.Token);
+        Assert.That(await ReadMessages(master, timeout.Token), Is.EqualTo(fullLog));
+        Assert.That(await ReadMessages(cluster.Secondary2, timeout.Token), Is.EqualTo(new[] { "m1" }));
+
+        await ReleaseReplicaAsync(slowLink, timeout.Token);
+        Assert.That((await waiting.WaitAsync(timeout.Token)).Message, Is.EqualTo("m3"));
+        await WaitForLogAsync(cluster.Secondary2, fullLog, timeout.Token);
+    }
+
+    [Test]
+    public async Task SecondaryAcknowledgesOnlyMatchingMessagesForAnExistingSequence()
+    {
+        await using var cluster = await ClusterHarness.StartAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await WriteMessage(cluster.ConnectToMaster(), "m1", TimeSpan.FromSeconds(10), timeout.Token);
+
+        await cluster.Secondary1.ProcessMessageAsync(new DataRequest { SequenceID = 1, Message = "m1" },
+            cancellationToken: timeout.Token);
+        var error = Assert.ThrowsAsync<RpcException>(async () => await cluster.Secondary1.ProcessMessageAsync(
+            new DataRequest { SequenceID = 1, Message = "conflict" }, cancellationToken: timeout.Token));
+        Assert.That(error!.StatusCode, Is.EqualTo(StatusCode.FailedPrecondition));
+        Assert.That(await ReadMessages(cluster.Secondary1, timeout.Token), Is.EqualTo(new[] { "m1" }));
+    }
+
     [Test]
     public async Task ConcurrentClientWritesAreAllStoredOnEveryNode()
     {
@@ -132,10 +279,30 @@ public class MessageServiceTest
         Assert.That(await ReadMessages(cluster.Secondary2, timeout.Token), Is.EqualTo(masterOrder), "Secondary2");
     }
 
-    private static async Task<MessageResponse> WriteMessage(MessageService.MessageServiceClient client, string message,
-        TimeSpan deadline, CancellationToken cancellationToken)
+    private static async Task ReleaseReplicaAsync(ReplicationGate link, CancellationToken cancellationToken)
     {
-        using var call = client.AddMessageAsync(new MessageRequest { Message = message },
+        link.AllowRequest();
+        await link.AllowAcknowledgement().WaitAsync(cancellationToken);
+    }
+
+    private static async Task AssertWriteIsPendingAsync(Task write, CancellationToken cancellationToken)
+    {
+        var observation = Task.Delay(TimeSpan.FromMilliseconds(200), cancellationToken);
+        Assert.That(await Task.WhenAny(write, observation), Is.SameAs(observation));
+        await observation;
+    }
+
+    private static async Task WaitForLogAsync(MessageService.MessageServiceClient client, string[] expected,
+        CancellationToken cancellationToken)
+    {
+        while (!(await ReadMessages(client, cancellationToken)).SequenceEqual(expected))
+            await Task.Delay(TimeSpan.FromMilliseconds(10), cancellationToken);
+    }
+
+    private static async Task<MessageResponse> WriteMessage(MessageService.MessageServiceClient client, string message,
+        TimeSpan deadline, CancellationToken cancellationToken, int writeConcern = 0)
+    {
+        using var call = client.AddMessageAsync(new MessageRequest { Message = message, WriteConcern = writeConcern },
             deadline: DateTime.UtcNow + deadline, cancellationToken: cancellationToken);
         return await call.ResponseAsync;
     }

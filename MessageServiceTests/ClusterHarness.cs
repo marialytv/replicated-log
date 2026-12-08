@@ -12,41 +12,48 @@ namespace MessageServiceTests;
 internal sealed class ClusterHarness : IAsyncDisposable
 {
     private static readonly Uri MasterAddress = new("http://master");
-    private static readonly Uri Secondary1Address = new("http://secondary1");
-    private static readonly Uri Secondary2Address = new("http://secondary2");
     private readonly List<GrpcChannel> _channels = new();
     private readonly WebApplication _master;
-    private readonly WebApplication _secondary1 = Program.BuildApplication(CreateBuilder());
-    private readonly WebApplication _secondary2 = Program.BuildApplication(CreateBuilder());
+    private readonly (Uri Address, WebApplication App)[] _secondaries;
 
-    public MessageService.MessageServiceClient Secondary1 { get; private set; } = null!;
-    public MessageService.MessageServiceClient Secondary2 { get; private set; } = null!;
+    public IReadOnlyList<MessageService.MessageServiceClient> Secondaries { get; private set; } = [];
+    public MessageService.MessageServiceClient Secondary1 => Secondaries[0];
+    public MessageService.MessageServiceClient Secondary2 => Secondaries[1];
 
-    private ClusterHarness(ReplicationGate? secondary1Gate, ReplicationGate? secondary2Gate)
+    private ClusterHarness(int secondaryCount, DelegatingHandler?[] links)
     {
         var builder = CreateBuilder();
-        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        builder.Configuration["ServiceConfig:IsMaster"] = "true";
+        _secondaries = new (Uri, WebApplication)[secondaryCount];
+        for (var index = 0; index < secondaryCount; index++)
         {
-            ["ServiceConfig:IsMaster"] = "true",
-            ["ServiceConfig:SecondariesEndpoints:0"] = Secondary1Address.AbsoluteUri,
-            ["ServiceConfig:SecondariesEndpoints:1"] = Secondary2Address.AbsoluteUri
-        });
-        ConfigureLink(builder.Services, Secondary1Address, _secondary1, secondary1Gate);
-        ConfigureLink(builder.Services, Secondary2Address, _secondary2, secondary2Gate);
+            var address = new Uri($"http://secondary{index + 1}");
+            var link = index < links.Length ? links[index] : null;
+            var replicaBuilder = CreateBuilder();
+            if (link is ReorderingLink reordering)
+                reordering.ObserveArrivals(replicaBuilder.Services);
+
+            var replica = Program.BuildApplication(replicaBuilder);
+            _secondaries[index] = (address, replica);
+            builder.Configuration[$"ServiceConfig:SecondariesEndpoints:{index}"] = address.AbsoluteUri;
+            ConfigureLink(builder.Services, address, replica, link);
+        }
         _master = Program.BuildApplication(builder);
     }
 
-    public static async Task<ClusterHarness> StartAsync(ReplicationGate? secondary1Gate = null,
-        ReplicationGate? secondary2Gate = null)
+    public static Task<ClusterHarness> StartAsync(DelegatingHandler? secondary1Link = null,
+        DelegatingHandler? secondary2Link = null) => StartAsync(2, secondary1Link, secondary2Link);
+
+    public static async Task<ClusterHarness> StartAsync(int secondaryCount, params DelegatingHandler?[] links)
     {
-        var cluster = new ClusterHarness(secondary1Gate, secondary2Gate);
+        var cluster = new ClusterHarness(secondaryCount, links);
         try
         {
-            await cluster._secondary1.StartAsync();
-            await cluster._secondary2.StartAsync();
+            foreach (var secondary in cluster._secondaries)
+                await secondary.App.StartAsync();
+
             await cluster._master.StartAsync();
-            cluster.Secondary1 = cluster.Connect(cluster._secondary1, Secondary1Address);
-            cluster.Secondary2 = cluster.Connect(cluster._secondary2, Secondary2Address);
+            cluster.Secondaries = cluster._secondaries.Select(node => cluster.Connect(node.App, node.Address)).ToArray();
             return cluster;
         }
         catch
@@ -58,9 +65,9 @@ internal sealed class ClusterHarness : IAsyncDisposable
 
     public MessageService.MessageServiceClient ConnectToMaster() => Connect(_master, MasterAddress);
 
-    public void SetSecondary1Delay(int seconds) => SetDelay(_secondary1, seconds);
+    public void SetSecondary1Delay(int seconds) => SetDelay(_secondaries[0].App, seconds);
 
-    public void SetSecondary2Delay(int seconds) => SetDelay(_secondary2, seconds);
+    public void SetSecondary2Delay(int seconds) => SetDelay(_secondaries[1].App, seconds);
 
     private static WebApplicationBuilder CreateBuilder()
     {
@@ -79,12 +86,12 @@ internal sealed class ClusterHarness : IAsyncDisposable
     }
 
     private static void ConfigureLink(IServiceCollection services, Uri address, WebApplication secondary,
-        ReplicationGate? gate)
+        DelegatingHandler? handler)
     {
         var link = services.AddHttpClient(address.AbsoluteUri)
             .ConfigurePrimaryHttpMessageHandler(() => secondary.GetTestServer().CreateHandler());
-        if (gate is not null)
-            link.AddHttpMessageHandler(() => gate);
+        if (handler is not null)
+            link.AddHttpMessageHandler(() => handler);
     }
 
     private MessageService.MessageServiceClient Connect(WebApplication node, Uri address)
@@ -103,24 +110,28 @@ internal sealed class ClusterHarness : IAsyncDisposable
         foreach (var channel in _channels)
             channel.Dispose();
 
+        await _master.StopAsync();
         await _master.DisposeAsync();
-        await _secondary2.DisposeAsync();
-        await _secondary1.DisposeAsync();
+        foreach (var secondary in _secondaries.Reverse())
+            await secondary.App.DisposeAsync();
     }
 }
 
-internal sealed class ReplicationGate : DelegatingHandler
+internal sealed class ReplicationGate(bool passFirstRequest = false) : DelegatingHandler
 {
     private readonly TaskCompletionSource _requestSent = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource _allowRequest = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<bool> _allowRequest = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _ackReceived = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _allowAck = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _ackForwarded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _requestCount;
 
     public Task RequestSent => _requestSent.Task;
     public Task AckReceived => _ackReceived.Task;
 
-    public void AllowRequest() => _allowRequest.TrySetResult();
+    public void AllowRequest() => _allowRequest.TrySetResult(true);
+
+    public void FailRequest() => _allowRequest.TrySetResult(false);
 
     public Task AllowAcknowledgement()
     {
@@ -131,8 +142,13 @@ internal sealed class ReplicationGate : DelegatingHandler
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
         CancellationToken cancellationToken)
     {
+        if (passFirstRequest && Interlocked.Increment(ref _requestCount) == 1)
+            return await base.SendAsync(request, cancellationToken);
+
         _requestSent.TrySetResult();
-        await _allowRequest.Task.WaitAsync(cancellationToken);
+        if (!await _allowRequest.Task.WaitAsync(cancellationToken))
+            throw new HttpRequestException("Replication link unavailable.");
+
         var response = await base.SendAsync(request, cancellationToken);
         _ackReceived.TrySetResult();
         try
