@@ -1,51 +1,41 @@
-# Replication log application
-## Installation
-To run the application run these commands in the parent folder:
+# Replicated Log — Iteration 2
+
+The Master appends each client write to its local in-memory log, then sends it to all Secondaries in parallel. Each Secondary exposes the contiguous prefix of the Master's sequence. Its log can temporarily lag behind the Master's.
+
+| Write concern | Client completes after |
+| --- | --- |
+| `1` | Master appends the write |
+| `2` | Master and one Secondary acknowledge the write |
+| `3` | All configured Secondaries acknowledge the write |
+
+Clients that omit the write concern retain the Iteration 1 behavior of waiting for all ACKs.
+
+## Integration tests
+
+From the repository root with the .NET 10 SDK:
+
+```sh
+dotnet test ReplicatedLog.sln --logger 'console;verbosity=normal'
 ```
-docker compose build --no-cache
-docker-compose up -d master-service secondary1-service secondary2-service
-docker compose run grpc-client
+
+The tests start one Master and two Secondaries for each case. They set a 5 s delay on S1 for `m1`, add a 6 s delay on S2 for `m2`, then reset both to zero for `m3` and verify the exact log on all three nodes. Separate cases pause both replication requests, verify that the Master already shows the write, then release the requests and forward the ACKs one at a time in both orders. The concurrency test sends 256 writes from eight clients and checks every node for missing or duplicate entries.
+
+## Docker Compose
+
+Start a fresh cluster and run the write concern and reordering scenarios from the console client.
+
+```sh
+docker compose config --quiet
+docker compose build
+docker compose up -d --force-recreate --wait master-service secondary1-service secondary2-service
+docker compose run --rm grpc-client
+docker compose logs master-service secondary1-service secondary2-service
+docker compose down
 ```
-Successful installation includes creating 3 services(master and 2 secondaries)
-and running console application.
 
-## Write Concern
-Write concern logic is tested in GrpcClient, 5s delay is introduced on the second service- 
-messages are sent to master service with different write concern parameters-
-note that task3 is sent with writeconcern=3, which means that master waits for it to response,
-but is not blocked and process msg4(sent in task4 with writeconcern=1).
+The client sends `msg1` with write concern 1, `msg2` with 2, `msg3` with 3, and `msg4` with 1 while the previous write can still be waiting for replication. It reads all three logs before and after the Secondaries catch up.
 
-Master and secondaries also temporarily return different message lists - that are in sync after rerun.
+To change replication timing, edit `ServiceConfig.DelayInSec` or `ServiceConfig.IsReorderingEnabled` in the bind-mounted Secondary configuration and allow the configuration watcher to reload it. The reordering scenario sends five more writes and reads the logs again. The Secondary logs include the sequence number for each acknowledged write.
 
-## Reodering
-Secondary1 service has IsReorderingEnabled app setting set to true, that adds a random delay,
-emulating messages arriving in a different sequence.
-In secondaries logs that sequence number can be checked.
-Grpc Client sends 5 messages to master, secondary1 stores them ordered, despite of emulated reordering.
-Below are the screenshots of secondary service logs-
-in what order messages were sent from master and how they were processed in secondaries.
 ![Secondary1 With Reordering](Screenshots/Secondary1ReorderingEnabled.png)
 ![Secondary2 Without Reordering](Screenshots/Secondary2ReorderingDisabled.png)
-
-Reodering can be turned on /off using by setting IsReorderingEnabled parameter in appsettings.*SecondaryService*.json
-Access appsettings file of each service from container->Bind Mounts.
-
-## Logging
-Logs can be found on container->Logs screen.
-
-Another option - Logs from calling get/post messages for each service(master and secondaries) can be found in 
-docker desktop-> select container(i.e. master-service)-> Files->app->logs-> 
-'grpcservice_log_master.txt'( for secondaries corresponding files are 'grpcservice_log_secondary1.txt',
-'grpcservice_log_secondary2.txt'). 
-
-## Changing replication lag(service delay)
-In order to change service delay,
-update DelayInSec setting in ServiceConfig block of each service appsetting.*servicename*.json file
-(appsettings.Master.json, appsettings.Secondary1.json, appsettings.Secondary2.json)
-and save corresponding appsetting file - delay will be updated automatically.
-
-Access appsettings file of each service from container->Bind Mounts.
-
-## Integration Tests
-In order to test different replication duration with different write concerns,
-run tests from MessageServiceTests project.

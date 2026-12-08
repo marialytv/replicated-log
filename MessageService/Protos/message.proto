@@ -4,9 +4,9 @@ option csharp_namespace = "GrpcServices";
 
 service MessageService {
   rpc GetMessages (Empty) returns (MessageList);
-  //called by external clients(accepted by master) 
+  // Client writes are accepted by the Master.
   rpc AddMessage (MessageRequest) returns (MessageResponse);
-  //called by the master for replication
+  // Replication from the Master to a Secondary.
   rpc ProcessMessage (DataRequest) returns (DataResponse);
 }
 
