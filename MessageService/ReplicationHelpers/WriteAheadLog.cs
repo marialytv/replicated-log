@@ -1,56 +1,39 @@
-namespace MessageService.ReplicationHelpers;
+namespace MasterService.ReplicationHelpers;
 
-public class WriteAheadLog
+public sealed class WriteAheadLog
 {
     private long _expectedSequence = 1;
-
-    // buffer for unordered messages
-    private readonly SortedDictionary<long, string> _buffer = new();
-
-    //ordered messages
+    private readonly Dictionary<long, string> _buffer = new();
     private readonly List<string> _committedMessages = [];
-
     private readonly Lock _lock = new();
 
-    public Task<string> AppendAsync(long sequenceId, string message)
+    public string InstanceId { get; } = Guid.NewGuid().ToString("N");
+
+    public bool Append(long sequenceId, string message)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sequenceId);
         lock (_lock)
         {
             if (sequenceId < _expectedSequence)
-            {
-                return Task.FromResult("Ignored (Duplicate)");
-            }
+                return _committedMessages[(int)(sequenceId - 1)] == message;
 
-            if (sequenceId > _expectedSequence)
-            {
-                _buffer[sequenceId] = message;
-                return Task.FromResult("Buffered Out of Order");
-            }
+            if (_buffer.TryGetValue(sequenceId, out var buffered))
+                return buffered == message;
 
-            Commit(sequenceId, message);
-            _expectedSequence++;
-
-            while (_buffer.TryGetValue(_expectedSequence, out var bufferedMessage))
+            _buffer.Add(sequenceId, message);
+            while (_buffer.Remove(_expectedSequence, out var next))
             {
-                Commit(_expectedSequence, bufferedMessage);
-                _buffer.Remove(_expectedSequence);
+                _committedMessages.Add(next);
                 _expectedSequence++;
             }
 
-            return Task.FromResult($"Processed {message} and Committed");
+            return true;
         }
-    }
-
-    private void Commit(long sequenceId, string message)
-    {
-        _committedMessages.Add(message);
     }
 
     public IReadOnlyList<string> GetCommittedMessages()
     {
         lock (_lock)
-        {
             return new List<string>(_committedMessages);
-        }
     }
 }

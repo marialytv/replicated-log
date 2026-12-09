@@ -34,6 +34,11 @@ try
         .ResponseAsync;
     await RunGetRequests();
     await RerunGetRequests(20);
+    var completed = await Task.WhenAny(task3, Task.Delay(TimeSpan.FromSeconds(1)));
+    if (completed == task3)
+        Console.WriteLine($"W=3 acknowledged: {(await task3).Message}");
+    else
+        Console.WriteLine("W=3 is still waiting for a replica.");
 }
 catch (RpcException e)
 {
@@ -60,7 +65,7 @@ async Task RerunGetRequests(int seconds)
     {
         Console.Write($"\rCall another Get requests to check the final state in: {seconds} seconds   ");
 
-        Thread.Sleep(1000);
+        await Task.Delay(TimeSpan.FromSeconds(1));
         seconds--;
     }
 
@@ -70,15 +75,22 @@ async Task RerunGetRequests(int seconds)
 
 async Task RunGetRequests()
 {
-    Console.Write("Messages from master: ");
-    var updatedMasterItems = await masterClient.GetMessagesAsync(new Empty());
-    WriteMessages(updatedMasterItems);
-    Console.Write("Messages from secondary1: ");
-    var updatedSecondary1Items = await secondary1Client.GetMessagesAsync(new Empty());
-    WriteMessages(updatedSecondary1Items);
-    Console.Write("Messages from secondary2: ");
-    var updatedSecondary2Items = await secondary2Client.GetMessagesAsync(new Empty());
-    WriteMessages(updatedSecondary2Items);
+    await PrintMessages("master", masterClient);
+    await PrintMessages("secondary1", secondary1Client);
+    await PrintMessages("secondary2", secondary2Client);
+}
+
+async Task PrintMessages(string node, MessageService.MessageServiceClient client)
+{
+    Console.Write($"Messages from {node}: ");
+    try
+    {
+        WriteMessages(await client.GetMessagesAsync(new Empty(), deadline: DateTime.UtcNow.AddSeconds(1)));
+    }
+    catch (RpcException error)
+    {
+        Console.WriteLine(error.StatusCode);
+    }
 }
 
 void WriteMessages(MessageList messages)

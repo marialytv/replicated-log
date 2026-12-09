@@ -1,49 +1,36 @@
 using Grpc.Net.Client;
-using MessageService.Settings;
+using GrpcServices;
+using MasterService.Settings;
 using Microsoft.Extensions.Options;
 
-namespace MessageService.Managers;
+namespace MasterService.Managers;
 
-public class ClusterManager
+public sealed class ClusterManager : IDisposable
 {
-    private readonly IDisposable _changeListener;
     private readonly List<GrpcChannel> _channels = new();
-    private readonly ILogger<ClusterManager> _logger;
-    public ServiceSetting ServiceSetting { get; private set; }
-    public Dictionary<string, GrpcServices.MessageService.MessageServiceClient> Clients { get; } = new();
-    public ClusterManager(IOptionsMonitor<ServiceSetting> optionsMonitor, ILogger<ClusterManager> logger)
+    public IReadOnlyDictionary<string, MessageService.MessageServiceClient> Clients { get; }
+
+    public ClusterManager(IOptions<ServiceSetting> settings, IHttpMessageHandlerFactory handlers)
     {
-        _logger = logger;
-        ServiceSetting = optionsMonitor.CurrentValue;
-        _changeListener = optionsMonitor.OnChange(newSettings =>
+        var clients = new Dictionary<string, MessageService.MessageServiceClient>();
+        foreach (var url in settings.Value.SecondariesEndpoints ?? [])
         {
-            ServiceSetting = newSettings;
-            _logger.LogInformation($"Service config was changed. New configs are: " +
-                                   $"\nDelay = {TimeSpan.FromMilliseconds(ServiceSetting.Delay).Seconds}s." +
-                                   $"\nIsAvailable={ServiceSetting.IsAvailable}");
-        })!;
-        
-        if (ServiceSetting.IsMaster)
-        { 
-            CreateClients();
-        }
-    }
-    private void CreateClients()
-    {
-        foreach (var url in ServiceSetting.SecondariesEndpoints ?? Enumerable.Empty<string>())
-        {
-            var channel = GrpcChannel.ForAddress(url);
+            if (clients.ContainsKey(url))
+                continue;
+
+            var channel = GrpcChannel.ForAddress(url, new GrpcChannelOptions
+            {
+                HttpHandler = handlers.CreateHandler(url)
+            });
             _channels.Add(channel);
-            Clients.Add(url, new GrpcServices.MessageService.MessageServiceClient(channel));
+            clients.Add(url, new MessageService.MessageServiceClient(channel));
         }
+        Clients = clients;
     }
-    
+
     public void Dispose()
     {
-        _changeListener.Dispose();
         foreach (var channel in _channels)
-        {
             channel.Dispose();
-        }
     }
 }
