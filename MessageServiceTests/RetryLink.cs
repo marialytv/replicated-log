@@ -8,8 +8,10 @@ internal sealed class RetryLink : DelegatingHandler
     private readonly ConcurrentDictionary<long, int> _attempts = new();
     private readonly ConcurrentDictionary<long, int> _delivered = new();
     private volatile bool _online = true;
+    private volatile int _delaySeconds;
 
     public bool Online { get => _online; set => _online = value; }
+    public int DelaySeconds { get => _delaySeconds; set => _delaySeconds = value; }
     public Func<long, int, CancellationToken, Task>? BeforeSend { get; init; }
     public Func<long, CancellationToken, Task>? BeforeAck { get; init; }
 
@@ -33,6 +35,10 @@ internal sealed class RetryLink : DelegatingHandler
         var attempt = _attempts.AddOrUpdate(sequence, 1, (_, value) => value + 1);
         if (!Online)
             throw new HttpRequestException("Secondary is offline.");
+
+        var delay = DelaySeconds;
+        if (delay > 0)
+            await Task.Delay(TimeSpan.FromSeconds(delay), cancellationToken);
 
         if (BeforeSend is not null)
             await BeforeSend(sequence, attempt, cancellationToken);

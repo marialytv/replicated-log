@@ -16,6 +16,8 @@ dotnet test ReplicatedLog.sln --logger 'console;verbosity=normal'
 
 The Iteration 3 harness covers recovery after drops, retry after ACK timeout with deduplication, a missing sequence followed by an out-of-order arrival, and a late Secondary while one client waits with `W=3` and another completes with `W=1`. The latter scenario also verifies that a pending delivery to one Secondary does not stop retries to another.
 
+The test transport controls artificial delay, link availability, and delivery order. The running services use their normal replication and heartbeat logic in these tests.
+
 ## Docker Compose
 
 ```sh
@@ -27,12 +29,10 @@ docker compose logs master-service secondary1-service secondary2-service
 docker compose down
 ```
 
-For the late-Secondary scenario, start Master and Secondary1, start the console client, then bring up Secondary2. The demo reads each reachable log and reports unavailable Secondaries while they are down.
+For the late-Secondary scenario, stop Secondary2, run the console client with `docker compose run --rm --no-deps grpc-client`, then start Secondary2 from another terminal. The demo reads each reachable log and reports unavailable Secondaries while they are down.
 
 Master exposes `GET /health` on its HTTP/2 endpoint. The JSON maps configured replica addresses to `Healthy`, `Suspected` after one failed heartbeat, or `Unhealthy` after two consecutive failures. A successful heartbeat restores `Healthy`.
 
 ```sh
 curl --http2-prior-knowledge http://localhost:5003/health
 ```
-
-The Secondary settings files support `ServiceConfig.IsAvailable`, `ServiceConfig.DelayInSec`, and `ServiceConfig.IsReorderingEnabled` for simulating availability, server-side delay, and random reordering. Save bind-mounted files in place to let the configuration reload.

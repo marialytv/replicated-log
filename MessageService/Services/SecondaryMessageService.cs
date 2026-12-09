@@ -1,18 +1,15 @@
 using Grpc.Core;
 using GrpcServices;
 using MasterService.ReplicationHelpers;
-using MasterService.Settings;
-using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 public sealed class SecondaryMessageService(
-    WriteAheadLog log, IOptionsMonitor<ServiceSetting> settings,
-    ILogger<SecondaryMessageService> logger) : MessageService.MessageServiceBase
+    WriteAheadLog log, ILogger<SecondaryMessageService> logger) : MessageService.MessageServiceBase
 {
     public override Task<HealthResponse> CheckHealth(Empty request, ServerCallContext context) =>
         Task.FromResult(new HealthResponse
         {
-            Status = (int)(settings.CurrentValue.IsAvailable ? HealthStatus.Healthy : HealthStatus.Unhealthy),
+            Status = (int)HealthStatus.Healthy,
             InstanceId = log.InstanceId
         });
 
@@ -27,19 +24,12 @@ public sealed class SecondaryMessageService(
     public override Task<MessageResponse> AddMessage(MessageRequest request, ServerCallContext context) =>
         throw new RpcException(new Status(StatusCode.FailedPrecondition, "Send client writes to the master."));
 
-    public override async Task<DataResponse> ProcessMessage(DataRequest request, ServerCallContext context)
+    public override Task<DataResponse> ProcessMessage(DataRequest request, ServerCallContext context)
     {
         if (request.SequenceID < 1)
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Sequence ID must be positive."));
 
-        var config = settings.CurrentValue;
-        if (!config.IsAvailable)
-            throw new RpcException(new Status(StatusCode.Unavailable, "Secondary is unavailable."));
-
-        if (config.IsReorderingEnabled)
-            await Task.Delay(Random.Shared.Next(10, 500), context.CancellationToken);
-
-        await Task.Delay(config.Delay, context.CancellationToken);
+        context.CancellationToken.ThrowIfCancellationRequested();
         if (!log.Append(request.SequenceID, request.Message))
         {
             throw new RpcException(new Status(StatusCode.FailedPrecondition,
@@ -48,6 +38,6 @@ public sealed class SecondaryMessageService(
 
         logger.LogInformation("Secondary acknowledged {Message} at sequence {Sequence}",
             request.Message, request.SequenceID);
-        return new DataResponse { Output = "Accepted", InstanceId = log.InstanceId };
+        return Task.FromResult(new DataResponse { Output = "Accepted", InstanceId = log.InstanceId });
     }
 }

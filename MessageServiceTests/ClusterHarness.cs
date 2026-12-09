@@ -5,7 +5,6 @@ using GrpcServices;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace MessageServiceTests;
@@ -99,10 +98,6 @@ internal sealed class ClusterHarness : IAsyncDisposable
         return (await client.GetFromJsonAsync<Dictionary<string, string>>("/health", cancellationToken))!;
     }
 
-    public void SetSecondary1Delay(int seconds) => SetDelay(_secondaries[0].App, seconds);
-
-    public void SetSecondary2Delay(int seconds) => SetDelay(_secondaries[1].App, seconds);
-
     private static WebApplicationBuilder CreateBuilder()
     {
         var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions
@@ -111,12 +106,6 @@ internal sealed class ClusterHarness : IAsyncDisposable
         });
         builder.WebHost.UseTestServer();
         return builder;
-    }
-
-    private static void SetDelay(WebApplication secondary, int seconds)
-    {
-        secondary.Configuration["ServiceConfig:DelayInSec"] = seconds.ToString(CultureInfo.InvariantCulture);
-        ((IConfigurationRoot)secondary.Configuration).Reload();
     }
 
     private static void ConfigureLink(IServiceCollection services, Uri address, WebApplication secondary,

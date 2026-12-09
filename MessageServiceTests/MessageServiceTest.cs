@@ -10,24 +10,26 @@ public partial class MessageServiceTest
     [Test]
     public async Task ChangesAndRemovesDelaysOnTheSameCluster()
     {
-        await using var cluster = await ClusterHarness.StartAsync();
+        var secondary1Link = new RetryLink();
+        var secondary2Link = new RetryLink();
+        await using var cluster = await ClusterHarness.StartAsync(secondary1Link, secondary2Link);
         var master = cluster.ConnectToMaster();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
 
-        cluster.SetSecondary1Delay(5);
+        secondary1Link.DelaySeconds = 5;
         var started = Stopwatch.GetTimestamp();
         await WriteMessage(master, "m1", TimeSpan.FromSeconds(10), timeout.Token);
         Assert.That(Stopwatch.GetElapsedTime(started), Is.GreaterThanOrEqualTo(TimeSpan.FromSeconds(4.9)), "m1 waits for S1");
         Assert.That(await ReadMessages(master, timeout.Token), Is.EqualTo(new[] { "m1" }));
 
-        cluster.SetSecondary2Delay(6);
+        secondary2Link.DelaySeconds = 6;
         started = Stopwatch.GetTimestamp();
         await WriteMessage(master, "m2", TimeSpan.FromSeconds(10), timeout.Token);
         Assert.That(Stopwatch.GetElapsedTime(started), Is.GreaterThanOrEqualTo(TimeSpan.FromSeconds(5.9)), "m2 waits for S2");
         Assert.That(await ReadMessages(master, timeout.Token), Is.EqualTo(new[] { "m1", "m2" }));
 
-        cluster.SetSecondary1Delay(0);
-        cluster.SetSecondary2Delay(0);
+        secondary1Link.DelaySeconds = 0;
+        secondary2Link.DelaySeconds = 0;
         await WriteMessage(master, "m3", TimeSpan.FromSeconds(4), timeout.Token);
 
         string[] expected = ["m1", "m2", "m3"];
